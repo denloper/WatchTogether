@@ -2,7 +2,7 @@
  * @name WatchTogether
  * @author DENLOPER
  * @description Карточки YouTube/YummyAnime и общая сессия: приглашение в чат, синхрон паузы и перемотки. Нужен плагин у обоих.
- * @version 1.9.7
+ * @version 1.9.8
  * @source https://github.com/denloper/WatchTogether
  * @updateUrl https://raw.githubusercontent.com/denloper/WatchTogether/main/WatchTogether.plugin.js
  */
@@ -78,6 +78,7 @@ module.exports = class WatchTogether {
         this.onDocAct = (event) => this.handleDocAct(event);
         document.addEventListener("click", this.onDocAct, true);
         document.addEventListener("mousedown", this.onDocAct, true);
+        document.addEventListener("pointerdown", this.onDocAct, true);
         BdApi.UI.showToast("Watch Together готов", { type: "info" });
         this.checkGitHubUpdate(false);
     }
@@ -92,6 +93,7 @@ module.exports = class WatchTogether {
         document.removeEventListener("leavepictureinpicture", this.onLeavePip);
         document.removeEventListener("click", this.onDocAct, true);
         document.removeEventListener("mousedown", this.onDocAct, true);
+        document.removeEventListener("pointerdown", this.onDocAct, true);
         window.removeEventListener("message", this.onYtMessage);
         this.unbindWindow();
         clearInterval(this.orphanTimer);
@@ -139,7 +141,7 @@ module.exports = class WatchTogether {
     pluginMeta() {
         return {
             name: "WatchTogether",
-            version: "1.9.7",
+            version: "1.9.8",
             source: "https://github.com/denloper/WatchTogether",
             updateUrl: "https://raw.githubusercontent.com/denloper/WatchTogether/main/WatchTogether.plugin.js",
         };
@@ -592,7 +594,14 @@ module.exports = class WatchTogether {
         }
         if (/yummyani|yummy-anime/.test(host) && /\/catalog\/item\/[^/?#]+/i.test(url.pathname)) {
             const path = url.pathname.replace(/\/+$/, "");
-            return { kind: "anime", id: path, key: `ya:${url.origin}${path}`, url: `${url.origin}${path}${url.search}` };
+            const episode = url.searchParams.get("episode") || "";
+            return {
+                kind: "anime",
+                id: path,
+                key: `ya:${url.origin}${path}:ep${episode || "1"}`,
+                url: `${url.origin}${path}${url.search}`,
+                episode,
+            };
         }
         return null;
     }
@@ -756,6 +765,7 @@ module.exports = class WatchTogether {
     }
 
     handleDocAct(event) {
+        if (event.target?.closest?.("#watch-together-theater")) return;
         const path = typeof event.composedPath === "function" ? event.composedPath() : [];
         const fromPath = path.find((node) => {
             const act = node?.getAttribute?.("data-wt-act");
@@ -763,36 +773,63 @@ module.exports = class WatchTogether {
         });
         const el = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
         const actNode = fromPath || el?.closest?.("[data-wt-act='join'], [data-wt-act='watch']");
-        if (!actNode || actNode.closest("#watch-together-theater")) return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.type !== "mousedown") return;
-        if (actNode.disabled || actNode.classList.contains("off")) return;
-        const act = actNode.getAttribute("data-wt-act");
-        if (act === "watch") {
-            const card = actNode.closest(".wt-card");
-            const key = card?.dataset.wtKey;
-            const scope = card?.closest('[id^="chat-messages-"]') || card?.closest('[class*="messageListItem"]') || card;
-            let info = card?.dataset.wtUrl ? this.parseLink(card.dataset.wtUrl) : null;
-            if (!info || (key && info.key !== key)) {
-                for (const link of scope?.querySelectorAll("a[href]") || []) {
-                    const parsed = this.parseLink(link.href);
-                    if (parsed && (!key || parsed.key === key)) {
-                        info = parsed;
-                        if (parsed.key === key) break;
+        if (actNode) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+            if (event.type !== "mousedown") return;
+            if (event.button != null && event.button !== 0) return;
+            if (actNode.disabled || actNode.classList.contains("off")) return;
+            const act = actNode.getAttribute("data-wt-act");
+            if (act === "watch") {
+                const card = actNode.closest(".wt-card");
+                const key = card?.dataset.wtKey;
+                const scope = card?.closest('[id^="chat-messages-"]') || card?.closest('[class*="messageListItem"]') || card;
+                let info = card?.dataset.wtUrl ? this.parseLink(card.dataset.wtUrl) : null;
+                if (!info || (key && info.key !== key)) {
+                    for (const link of scope?.querySelectorAll("a[href]") || []) {
+                        const parsed = this.parseLink(link.href);
+                        if (parsed && (!key || parsed.key === key)) {
+                            info = parsed;
+                            if (parsed.key === key) break;
+                        }
                     }
                 }
+                if (info) this.startSession(info);
+                return;
             }
-            if (info) this.startSession(info);
+            const card = actNode.closest(".wt-invite");
+            if (!card || card.classList.contains("ended")) return;
+            const scope = card.closest('[id^="chat-messages-"]') || card.closest('[class*="messageListItem"]');
+            const session = (scope && this.sessionFromNode(scope)) || this.sessionFromCard(card);
+            if (!session?.id || session.ended) return;
+            this.unlockPlayback();
+            this.joinSession(session);
             return;
         }
-        const card = actNode.closest(".wt-invite");
-        if (!card || card.classList.contains("ended")) return;
-        const scope = card.closest('[id^="chat-messages-"]') || card.closest('[class*="messageListItem"]');
-        const session = (scope && this.sessionFromNode(scope)) || this.sessionFromCard(card);
-        if (!session?.id || session.ended) return;
-        this.unlockPlayback();
-        this.joinSession(session);
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (event.button != null && event.button !== 0) return;
+        const link = el?.closest?.("a[href]")
+            || path.find((node) => node?.tagName === "A" && node.getAttribute?.("href"));
+        const href = link?.href || link?.getAttribute?.("href");
+        let info = href ? this.parseLink(href) : null;
+        if (!info && el?.closest?.('[class*="embedWrapper"], [class*="embedFull"], [class*="embedMedia"]')) {
+            const message = el.closest('[id^="chat-messages-"]') || el.closest('[class*="messageListItem"]');
+            for (const node of message?.querySelectorAll("a[href]") || []) {
+                const parsed = this.parseLink(node.href);
+                if (parsed?.kind === "anime") {
+                    info = parsed;
+                    break;
+                }
+            }
+        }
+        if (info?.kind !== "anime") return;
+        if (link?.closest?.(".wt-card, .wt-invite")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+        if (event.type !== "mousedown") return;
+        this.startSession(info);
     }
 
     mountCard(scope, link, info) {
@@ -944,6 +981,86 @@ module.exports = class WatchTogether {
         if (!url) return "";
         if (url.startsWith("//")) return `https:${url}`;
         try { return new URL(url, base).href; } catch (error) { return url; }
+    }
+
+    animePageId(html) {
+        const raw = String(html || "");
+        const match = raw.match(/<meta[^>]+(?:id|name)=["']page_id["'][^>]*content=["'](\d+)["']/i)
+            || raw.match(/<meta[^>]+content=["'](\d+)["'][^>]*(?:id|name)=["']page_id["']/i);
+        return match ? match[1] : "";
+    }
+
+    animeEpisode(url, html) {
+        try {
+            const fromUrl = new URL(url).searchParams.get("episode");
+            if (fromUrl && /^\d+$/.test(fromUrl)) return fromUrl;
+        } catch (error) { /* keep */ }
+        const fromHtml = String(html || "").match(/[?&]episode=(\d+)/i);
+        return fromHtml ? fromHtml[1] : "1";
+    }
+
+    animeVideosUrl(pageUrl, pageId) {
+        let origin = "https://old.yummyani.me";
+        try { origin = new URL(pageUrl).origin || origin; } catch (error) { /* keep */ }
+        return `${origin}/api/anime/${pageId}/videos`;
+    }
+
+    normalizeIframe(url) {
+        const raw = String(url || "").trim();
+        if (!raw) return "";
+        if (raw.startsWith("//")) return "https:" + raw;
+        return raw;
+    }
+
+    pickAnimeVideo(videos, episode) {
+        const want = String(episode || "1");
+        const list = (videos || []).map((item) => {
+            const data = item?.data || {};
+            return {
+                number: String(item?.number || ""),
+                player: String(data.player || ""),
+                dubbing: String(data.dubbing || ""),
+                iframe: this.normalizeIframe(item?.iframe_url || ""),
+            };
+        }).filter((item) => item.iframe);
+        const ep = list.filter((item) => item.number === want);
+        const pool = ep.length ? ep : list;
+        const score = (item) => {
+            const player = item.player.toLowerCase();
+            const iframe = item.iframe.toLowerCase();
+            const dub = item.dubbing.toLowerCase();
+            let n = 0;
+            if (/kodik/.test(player) || /kodikplayer\.com|kodik\.info/.test(iframe)) n += 100;
+            else if (/aksor/.test(player) || /aksor\.tv/.test(iframe)) n += 50;
+            else if (/alloha/.test(player) || /alloha/.test(iframe)) n += 30;
+            else if (/cvh/.test(player) || /iframecvh/.test(iframe)) n += 5;
+            if (/anilibria/.test(dub)) n += 8;
+            return n;
+        };
+        return pool.slice().sort((a, b) => score(b) - score(a))[0] || null;
+    }
+
+    async resolveAnimePlayer(info) {
+        const html = await this.getText(info.url);
+        const pageId = this.animePageId(html);
+        const episode = this.animeEpisode(info.url, html);
+        let videos = [];
+        if (pageId) {
+            const data = await this.getJson(this.animeVideosUrl(info.url, pageId));
+            videos = Array.isArray(data?.response) ? data.response : [];
+            if (!videos.length && !/old\.yummyani\.me/i.test(String(info.url || ""))) {
+                const fallback = await this.getJson(`https://old.yummyani.me/api/anime/${pageId}/videos`);
+                videos = Array.isArray(fallback?.response) ? fallback.response : [];
+            }
+        }
+        const picked = this.pickAnimeVideo(videos, episode);
+        return {
+            pageId,
+            episode,
+            playerUrl: picked?.iframe || "",
+            playerName: picked?.player || "",
+            dubbing: picked?.dubbing || "",
+        };
     }
 
     sessionMedia(info) {
@@ -1167,6 +1284,7 @@ module.exports = class WatchTogether {
         clearInterval(this.syncTimer);
         this.syncTimer = setInterval(() => {
             if (this.session?.role === "host") {
+                this.kodikPoll();
                 this.publish(false);
                 this.checkEnded();
             }
@@ -1402,7 +1520,7 @@ module.exports = class WatchTogether {
         this.syncPinChrome();
         this.syncInviteChrome();
         this.paintQueue();
-        if (info.kind === "anime") this.mountAnime(info.url, meta);
+        if (info.kind === "anime") await this.mountAnime(info, meta);
         else {
             this.mountIframe(info.id);
             if (host) this.upgradeToFilePlayer(info.id, true);
@@ -1410,18 +1528,60 @@ module.exports = class WatchTogether {
         if (!host) this.armGuestKick();
     }
 
-    mountAnime(url, meta) {
+    async mountAnime(info, meta) {
         const root = this.theaterRoot();
         const old = root?.querySelector(".wt-th-frame, .wt-th-poster");
         if (!old) return;
-        const box = document.createElement("div");
-        box.className = "wt-th-frame";
-        box.style.background = meta?.poster ? `center/cover url("${meta.poster}")` : "#000";
-        box.style.display = "grid";
-        box.style.placeItems = "center";
-        box.innerHTML = `<button type="button" class="wt-btn watch" data-wt-act="open-anime">Открыть аниме</button>`;
-        old.replaceWith(box);
-        this.openUrl(url);
+        const loading = document.createElement("div");
+        loading.className = "wt-th-frame";
+        loading.style.display = "grid";
+        loading.style.placeItems = "center";
+        loading.style.color = "#dbdee1";
+        loading.style.background = meta?.poster ? `center/cover url("${meta.poster}")` : "#000";
+        loading.textContent = "Загружаю плеер…";
+        old.replaceWith(loading);
+        const resolved = await this.resolveAnimePlayer(info);
+        if (this.closing || this.current?.info?.key !== info.key) return;
+        const next = { ...info, ...resolved };
+        if (resolved.episode && !/[?&]episode=\d+/i.test(next.url)) {
+            next.url += (next.url.includes("?") ? "&" : "?") + "episode=" + resolved.episode;
+            next.key = `ya:${next.url.split("?")[0]}:ep${resolved.episode}`;
+        }
+        this.current.info = next;
+        if (this.session && this.session.role === "host") {
+            this.session.videoId = this.sessionMedia(next);
+        }
+        if (resolved.playerUrl) {
+            this.mountAnimeIframe(resolved.playerUrl);
+            return;
+        }
+        loading.textContent = "Не удалось встроить плеер";
+        BdApi.UI.showToast("Плеер аниме не найден", { type: "error" });
+    }
+
+    mountAnimeIframe(src) {
+        const root = this.theaterRoot();
+        const old = root?.querySelector(".wt-th-frame, .wt-th-poster");
+        if (!old) return;
+        const iframe = document.createElement("iframe");
+        iframe.className = "wt-th-frame";
+        iframe.id = "wt-ya-frame";
+        iframe.dataset.wtKind = "anime";
+        iframe.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
+        iframe.setAttribute("allow", "autoplay *; encrypted-media *; picture-in-picture *; fullscreen *");
+        iframe.allowFullscreen = true;
+        iframe.referrerPolicy = "no-referrer-when-downgrade";
+        iframe.src = src;
+        iframe.addEventListener("load", () => {
+            setTimeout(() => this.kodikCommand("play"), 400);
+            setTimeout(() => this.kodikCommand("volume", { volume: this.baseVolume }), 700);
+            if (this.session?.role === "guest") {
+                this.kodikCommand("mute");
+                this.kickGuestPlay();
+            }
+        });
+        old.replaceWith(iframe);
+        this.yt = { time: 0, paused: false, ready: false, duration: 0 };
     }
 
     mountIframe(id) {
@@ -1464,10 +1624,73 @@ module.exports = class WatchTogether {
     ytCommand(func, args = []) {
         const iframe = this.playerIframe();
         if (!iframe?.contentWindow) return;
+        if (iframe.dataset.wtKind === "anime") {
+            if (func === "seekTo") this.kodikCommand("seek", { seconds: Number(args[0]) || 0 });
+            else if (func === "setVolume") this.kodikCommand("volume", { volume: Math.min(1, Math.max(0, (Number(args[0]) || 0) / 100)) });
+            else if (func === "playVideo") this.kodikCommand("play");
+            else if (func === "pauseVideo" || func === "stopVideo") this.kodikCommand("pause");
+            else if (func === "mute") this.kodikCommand("mute");
+            else if (func === "unMute") this.kodikCommand("unmute");
+            return;
+        }
         iframe.contentWindow.postMessage(JSON.stringify({ event: "command", func, args }), "*");
     }
 
+    kodikCommand(method, extra = {}) {
+        const iframe = this.playerIframe();
+        if (!iframe?.contentWindow || iframe.dataset.wtKind !== "anime") return;
+        iframe.contentWindow.postMessage({ key: "kodik_player_api", value: { method, ...extra } }, "*");
+    }
+
+    kodikPoll() {
+        this.kodikCommand("get_time");
+    }
+
+    ingestKodik(event) {
+        const iframe = this.playerIframe();
+        if (!iframe || iframe.dataset.wtKind !== "anime") return false;
+        if (event.source && event.source !== iframe.contentWindow) return false;
+        let data = event.data;
+        if (typeof data === "string") {
+            try { data = JSON.parse(data); } catch (error) { return false; }
+        }
+        if (!data || typeof data !== "object") return false;
+        const key = String(data.key || "");
+        if (!key.startsWith("kodik_player")) return false;
+        const value = data.value;
+        if (key === "kodik_player_time_update" || key === "kodik_player_time") {
+            this.yt.time = Number(value) || 0;
+            this.yt.ready = true;
+            return true;
+        }
+        if (key === "kodik_player_duration_update") {
+            this.yt.duration = Number(value) || 0;
+            return true;
+        }
+        if (key === "kodik_player_play" || key === "kodik_player_video_started") {
+            const changed = this.yt.paused;
+            this.yt.paused = false;
+            this.yt.ready = true;
+            this.hideGuestTap();
+            if (changed && this.session?.role === "host" && !this.applying) this.publish(true);
+            return true;
+        }
+        if (key === "kodik_player_pause") {
+            const changed = !this.yt.paused;
+            this.yt.paused = true;
+            if (changed && this.session?.role === "host" && !this.applying) this.publish(true);
+            return true;
+        }
+        if (key === "kodik_player_video_ended") {
+            this.yt.paused = true;
+            this.playNext();
+            return true;
+        }
+        return true;
+    }
+
     ingestYt(event) {
+        if (this.ingestKodik(event)) return;
         const iframe = this.playerIframe();
         if (!iframe || event.source !== iframe.contentWindow) return;
         let data = event.data;
@@ -1542,7 +1765,6 @@ module.exports = class WatchTogether {
             }
             if (act === "add") { event.preventDefault(); this.addFromInput(false); return; }
             if (act === "playnow") { event.preventDefault(); this.addFromInput(true); return; }
-            if (act === "open-anime") { event.preventDefault(); this.openUrl(this.current?.info?.url || ""); return; }
             if (act === "drop") {
                 event.preventDefault();
                 event.stopPropagation();
@@ -2321,10 +2543,16 @@ module.exports = class WatchTogether {
     }
 
     enqueueNextAnime(info) {
-        if (info.kind !== "anime") return;
-        const match = String(info.url || "").match(/([?&]episode=)(\d+)/i);
+        if (info?.kind !== "anime") return;
+        let url = String(info.url || "");
+        let match = url.match(/([?&]episode=)(\d+)/i);
+        if (!match) {
+            const episode = String(info.episode || "1");
+            url += (url.includes("?") ? "&" : "?") + "episode=" + episode;
+            match = url.match(/([?&]episode=)(\d+)/i);
+        }
         if (!match) return;
-        const nextUrl = info.url.replace(match[0], `${match[1]}${Number(match[2]) + 1}`);
+        const nextUrl = url.replace(match[0], `${match[1]}${Number(match[2]) + 1}`);
         const next = this.parseLink(nextUrl);
         if (!next || this.queue.some((item) => item.info.key === next.key)) return;
         this.loadMeta(next).then((meta) => {
@@ -2361,8 +2589,8 @@ module.exports = class WatchTogether {
         const title = this.theaterRoot()?.querySelector(".wt-th-title");
         if (title) title.textContent = meta.title || "Watch Together";
         if (info.kind === "anime") {
-            this.mountAnime(info.url, meta);
-            this.enqueueNextAnime(info);
+            await this.mountAnime(info, meta);
+            this.enqueueNextAnime(this.current?.info || info);
         } else {
             this.mountIframe(info.id);
             if (this.session?.role !== "guest") this.upgradeToFilePlayer(info.id, true);
