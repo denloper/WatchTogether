@@ -87,6 +87,111 @@ test("watch button click is not cancelled by pointerdown", () => {
     assert.equal(prevented, false);
 });
 
+test("guest YouTube overlay click starts playback", () => {
+    assert.equal(source.includes("Нажми, чтобы начать просмотр"), true);
+    assert.equal(source.includes("guestStartPlayback"), true);
+    assert.equal(source.includes("enablejsapi=1"), true);
+    const commands = [];
+    let mounted = "";
+    const prev = {
+        unlock: plugin.unlockPlayback,
+        mount: plugin.mountIframe,
+        upgrade: plugin.upgradeToFilePlayer,
+        yt: plugin.ytCommand,
+        listen: plugin.ytListen,
+        expected: plugin.expectedTime,
+    };
+    plugin.session = { role: "guest", kind: "yt", videoId: "dQw4w9WgXcQ", paused: false, time: 12, at: Date.now() };
+    plugin.current = { info: { kind: "youtube", id: "dQw4w9WgXcQ" } };
+    plugin.unlockPlayback = () => {};
+    plugin.mountIframe = (id, options) => { mounted = `${id}:${options?.gesture ? 1 : 0}`; };
+    plugin.upgradeToFilePlayer = async () => {};
+    plugin.ytCommand = (func) => { commands.push(func); };
+    plugin.ytListen = () => {};
+    const ok = plugin.guestStartPlayback();
+    plugin.unlockPlayback = prev.unlock;
+    plugin.mountIframe = prev.mount;
+    plugin.upgradeToFilePlayer = prev.upgrade;
+    plugin.ytCommand = prev.yt;
+    plugin.ytListen = prev.listen;
+    plugin.expectedTime = prev.expected;
+    assert.equal(ok, true);
+    assert.equal(plugin.ytUnlocked, true);
+    assert.equal(mounted, "dQw4w9WgXcQ:1");
+    assert.ok(commands.includes("playVideo"));
+    assert.ok(commands.includes("unMute"));
+});
+
+test("host and guest both mount anime iframe from resolved player URL", async () => {
+    const playerUrl = "https://kodikplayer.com/season/1/hash/720p?episode=1";
+    const info = {
+        kind: "anime",
+        key: "ya:https://old.yummyani.me/catalog/item/x:ep1",
+        url: "https://old.yummyani.me/catalog/item/x",
+    };
+    const old = { replaceWith() {}, classList: { contains: () => false } };
+    const prev = {
+        theater: plugin.theaterRoot,
+        mount: plugin.mountAnimeIframe,
+        resolve: plugin.resolveAnimePlayer,
+        publish: plugin.publish,
+        document: global.document,
+    };
+    global.document = {
+        createElement: () => ({ style: {}, className: "", textContent: "", replaceWith() {} }),
+        querySelectorAll: () => [],
+        querySelector: () => null,
+        getElementById: () => null,
+    };
+    plugin.theaterRoot = () => ({ querySelector: () => old });
+    plugin.publish = () => {};
+    let mounted = "";
+    plugin.mountAnimeIframe = (src) => { mounted = src; };
+    plugin.closing = false;
+    plugin.current = { info: { ...info } };
+    plugin.session = { role: "host", kind: "ya", playerUrl: "" };
+    plugin.resolveAnimePlayer = async () => ({ playerUrl, episode: "1", pageId: "1" });
+    const hostOk = await plugin.mountAnime(info, {});
+    assert.equal(hostOk, true);
+    assert.equal(mounted, playerUrl);
+    assert.equal(plugin.session.playerUrl, playerUrl);
+
+    mounted = "";
+    plugin.session = { role: "guest", kind: "ya", playerUrl };
+    plugin.current = { info: { ...info, playerUrl } };
+    plugin.resolveAnimePlayer = async () => { throw new Error("guest should use published player URL"); };
+    const guestOk = await plugin.mountAnime({ ...info, playerUrl }, {});
+    plugin.theaterRoot = prev.theater;
+    plugin.mountAnimeIframe = prev.mount;
+    plugin.resolveAnimePlayer = prev.resolve;
+    plugin.publish = prev.publish;
+    global.document = prev.document;
+    assert.equal(guestOk, true);
+    assert.equal(mounted, playerUrl);
+});
+
+test("observers list fills when a guest joins", () => {
+    plugin.viewers = new Set();
+    plugin.viewerMeta = new Map();
+    plugin.session = { id: "abc", role: "host", hostId: "1", messageId: "m1", viewerIds: [] };
+    plugin.publish = () => {};
+    plugin.refreshLocalInvites = () => {};
+    plugin.addViewer("42");
+    assert.deepEqual(plugin.viewerIds(plugin.session), ["42"]);
+    const html = plugin.watchersHtml(plugin.session);
+    assert.ok(html.includes("wt-invite-watcher"));
+    assert.equal(html.includes("Пока никто не присоединился"), false);
+
+    plugin.ingestReaction({ messageId: "m1", userId: "99", emoji: { name: "👀" } }, true);
+    assert.ok(plugin.viewers.has("99"));
+
+    const parsed = plugin.parseSessionText("Смотрим вместе\n`wt1|abc|yt|dQw4w9WgXcQ|1.00|0|1|1|2|0|42,99|`");
+    assert.deepEqual(parsed.viewerIds, ["42", "99"]);
+    const ping = plugin.parseJoinPing("wtj|abc|42|https%3A%2F%2Fkodikplayer.com%2Fx");
+    assert.equal(ping.userId, "42");
+    assert.equal(ping.playerUrl, "https://kodikplayer.com/x");
+});
+
 test("live: resolve Kodik iframe for fire brigade anime", async () => {
     const info = plugin.parseLink("https://old.yummyani.me/catalog/item/plamennaya-brigada-pozharnyh");
     const resolved = await plugin.resolveAnimePlayer(info);

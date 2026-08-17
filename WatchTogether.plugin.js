@@ -2,7 +2,7 @@
  * @name WatchTogether
  * @author DENLOPER
  * @description Карточки YouTube/YummyAnime и общая сессия: приглашение в чат, синхрон паузы и перемотки. Нужен плагин у обоих.
- * @version 1.9.9
+ * @version 1.10.0
  * @source https://github.com/denloper/WatchTogether
  * @updateUrl https://raw.githubusercontent.com/denloper/WatchTogether/main/WatchTogether.plugin.js
  */
@@ -51,6 +51,11 @@ module.exports = class WatchTogether {
         this.orphanTimer = null;
         this.tearingDown = false;
         this.joinBusy = false;
+        this.ytUnlocked = false;
+        this.lastYtSync = null;
+        this.pendingAnime = null;
+        this.viewerMeta = new Map();
+        this.lastCollect = 0;
     }
 
     start() {
@@ -139,7 +144,7 @@ module.exports = class WatchTogether {
     pluginMeta() {
         return {
             name: "WatchTogether",
-            version: "1.9.9",
+            version: "1.10.0",
             source: "https://github.com/denloper/WatchTogether",
             updateUrl: "https://raw.githubusercontent.com/denloper/WatchTogether/main/WatchTogether.plugin.js",
         };
@@ -327,6 +332,14 @@ module.exports = class WatchTogether {
     width: 20px; height: 20px; border-radius: 50%; object-fit: cover; background: #2b2d31; flex: 0 0 20px;
 }
 .wt-invite-empty { font-size: 12px; color: #949ba4; }
+.wt-th-error {
+    display: grid; place-items: center; align-content: center; gap: 10px;
+    color: #dbdee1; background: #000; text-align: center; padding: 16px; font-size: 13px;
+}
+.wt-th-error button {
+    height: 32px; padding: 0 14px; border: 0; border-radius: 8px; cursor: pointer;
+    background: #5865f2; color: #fff; font: 700 12px var(--font-primary, "gg sans", "Segoe UI", sans-serif);
+}
 #watch-together-theater, #watch-together-theater * { box-sizing: border-box; -webkit-app-region: no-drag; }
 #watch-together-theater {
     position: fixed; right: 16px; bottom: 80px; z-index: 2147482000; width: 420px;
@@ -428,8 +441,14 @@ module.exports = class WatchTogether {
 `;
     }
 
+    fluxDispatcher() {
+        return BdApi.Webpack?.getByKeys?.("subscribe", "unsubscribe", "dispatch", "wait")
+            || BdApi.Webpack?.getModule?.((mod) => mod?.subscribe && mod?.unsubscribe && mod?.dispatch && mod?.wait && !mod.connectStores, { searchExports: true })
+            || BdApi.Webpack?.getByKeys?.("subscribe", "unsubscribe", "dispatch");
+    }
+
     hookMessages() {
-        const dispatcher = BdApi.Webpack?.getByKeys?.("subscribe", "unsubscribe", "dispatch");
+        const dispatcher = this.fluxDispatcher();
         if (!dispatcher) return;
         this.dispatcher = dispatcher;
         this.onMsg = (event) => {
@@ -443,6 +462,9 @@ module.exports = class WatchTogether {
         this.onUnreact = (event) => this.ingestReaction(event, false);
         dispatcher.subscribe("MESSAGE_REACTION_ADD", this.onReact);
         dispatcher.subscribe("MESSAGE_REACTION_REMOVE", this.onUnreact);
+        if (dispatcher.subscribe.length) {
+            try { dispatcher.subscribe("MESSAGE_REACTION_ADD_MANY", this.onReact); } catch (error) { /* ignore */ }
+        }
     }
 
     unhookMessages() {
@@ -451,9 +473,15 @@ module.exports = class WatchTogether {
             this.dispatcher?.unsubscribe("MESSAGE_UPDATE", this.onMsg);
             this.dispatcher?.unsubscribe("MESSAGE_REACTION_ADD", this.onReact);
             this.dispatcher?.unsubscribe("MESSAGE_REACTION_REMOVE", this.onUnreact);
+            try { this.dispatcher?.unsubscribe("MESSAGE_REACTION_ADD_MANY", this.onReact); } catch (error) { /* ignore */ }
         } catch (error) {
             // ignore
         }
+    }
+
+    discordRest() {
+        return BdApi.Webpack?.getByKeys?.("getAPIBaseURL", "get", "put")
+            || BdApi.Webpack?.getModule?.((mod) => typeof mod?.getAPIBaseURL === "function" && typeof mod?.put === "function" && typeof mod?.get === "function", { searchExports: true });
     }
 
     discord() {
@@ -463,7 +491,9 @@ module.exports = class WatchTogether {
             messages: BdApi.Webpack?.getByKeys?.("jumpToMessage", "_sendMessage")
                 || BdApi.Webpack?.getByKeys?.("sendMessage", "editMessage", "deleteMessage")
                 || BdApi.Webpack?.getByKeys?.("sendMessage", "editMessage"),
-            reactions: BdApi.Webpack?.getByKeys?.("addReaction", "removeReaction"),
+            reactions: BdApi.Webpack?.getByKeys?.("addReaction", "removeReaction", "addBurstReaction")
+                || BdApi.Webpack?.getByKeys?.("addReaction", "removeReaction"),
+            rest: this.discordRest(),
         };
     }
 
@@ -534,6 +564,11 @@ module.exports = class WatchTogether {
                 this.session = { ...this.session, ...session };
                 if (changed) this.switchMedia(this.infoFromSession(session), false);
                 else this.applySession(session);
+                if (session.playerUrl && this.current?.info?.kind === "anime") {
+                    const frame = this.playerIframe();
+                    const broken = !frame || frame.classList?.contains("wt-th-error") || frame.dataset?.wtKind !== "anime";
+                    if (broken) this.mountAnimeIframe(session.playerUrl);
+                }
             }
         }
     }
@@ -624,8 +659,10 @@ module.exports = class WatchTogether {
 
     parseSessionText(text) {
         const blob = String(text || "").replace(/[\u200b\u200c\u200d\ufeff]/g, "").replace(/\s+/g, " ");
-        const next = blob.match(/wt1\|([A-Za-z0-9]+)\|(yt|ya)\|([^|]+)\|([\d.]+)\|([01])\|(\d+)\|(\d+)(?:\|(\d+))?(?:\|([01]))?(?:\|([0-9,]*))?/);
+        const next = blob.match(/wt1\|([A-Za-z0-9]+)\|(yt|ya)\|([^|]+)\|([\d.]+)\|([01])\|(\d+)\|(\d+)(?:\|(\d+))?(?:\|([01]))?(?:\|([0-9,]*))?(?:\|([^|\s]*))?/);
         if (next) {
+            let playerUrl = next[11] || "";
+            try { playerUrl = playerUrl ? decodeURIComponent(playerUrl) : ""; } catch (error) { /* keep */ }
             return {
                 id: next[1],
                 kind: next[2],
@@ -637,6 +674,7 @@ module.exports = class WatchTogether {
                 seq: Number(next[8] || 0),
                 ended: next[9] === "1",
                 viewerIds: (next[10] || "").split(",").map((id) => id.trim()).filter(Boolean),
+                playerUrl,
             };
         }
         const match = blob.match(/wt1\|([A-Za-z0-9]+)\|([A-Za-z0-9_-]{11})\|([\d.]+)\|([01])\|(\d+)\|(\d+)(?:\|(\d+))?/);
@@ -668,7 +706,9 @@ module.exports = class WatchTogether {
             if (url && !/^https?:/i.test(url)) {
                 url = url.startsWith("/") ? `https://old.yummyani.me${url}` : `https://${url}`;
             }
-            return this.parseLink(url) || { kind: "anime", id: url, key: `ya:${url}`, url };
+            const parsed = this.parseLink(url) || { kind: "anime", id: url, key: `ya:${url}`, url };
+            if (session.playerUrl) parsed.playerUrl = session.playerUrl;
+            return parsed;
         }
         return {
             kind: "youtube",
@@ -691,7 +731,8 @@ module.exports = class WatchTogether {
     inviteContent(session, title) {
         const kind = session.kind || "yt";
         const viewers = this.viewerIds(session).join(",");
-        const token = `wt1|${session.id}|${kind}|${session.videoId}|${(session.time || 0).toFixed(2)}|${session.paused || session.ended ? "1" : "0"}|${session.at}|${session.hostId}|${session.seq || 0}|${session.ended ? "1" : "0"}|${viewers}`;
+        const player = encodeURIComponent(session.playerUrl || this.current?.info?.playerUrl || "");
+        const token = `wt1|${session.id}|${kind}|${session.videoId}|${(session.time || 0).toFixed(2)}|${session.paused || session.ended ? "1" : "0"}|${session.at}|${session.hostId}|${session.seq || 0}|${session.ended ? "1" : "0"}|${viewers}|${player}`;
         const head = session.ended
             ? "Активность закончена"
             : (session.paused ? "Смотрим вместе · пауза" : "Смотрим вместе");
@@ -708,18 +749,112 @@ module.exports = class WatchTogether {
         return lines.join("\n");
     }
 
+    rememberProfile(user) {
+        const id = String(user?.id || user?.userId || "");
+        if (!id) return;
+        if (!this.viewerMeta) this.viewerMeta = new Map();
+        const avatarHash = user.avatar || user.avatarHash;
+        const avatar = user.getAvatarURL?.(undefined, 64, false)
+            || (avatarHash ? `https://cdn.discordapp.com/avatars/${id}/${avatarHash}.png?size=64` : "");
+        this.viewerMeta.set(id, {
+            name: user.global_name || user.globalName || user.username || user.displayName || "друг",
+            avatar,
+        });
+    }
+
     hostProfile(id) {
         const user = BdApi.Webpack?.getStore?.("UserStore")?.getUser?.(id);
+        const cached = this.viewerMeta?.get(String(id));
+        const fallback = `https://cdn.discordapp.com/embed/avatars/${Math.abs(Number(id) % 6) || 0}.png`;
         return {
             id: String(id || ""),
-            name: user?.globalName || user?.username || "друг",
-            avatar: user?.getAvatarURL?.(undefined, 64, false) || "",
+            name: user?.globalName || user?.username || cached?.name || "друг",
+            avatar: user?.getAvatarURL?.(undefined, 64, false) || cached?.avatar || fallback,
         };
     }
 
     viewerIds(session) {
-        if (this.session?.id === session?.id && this.session.role === "host") return [...this.viewers];
+        if (this.session?.id === session?.id && this.session.role === "host") {
+            for (const id of session?.viewerIds || []) {
+                const uid = String(id || "").trim();
+                if (uid) this.viewers.add(uid);
+            }
+            return [...this.viewers];
+        }
         return [...(session?.viewerIds || [])].map(String).filter(Boolean);
+    }
+
+    addViewer(userId, silent) {
+        const uid = String(userId || "").trim();
+        const me = String(this.discord().user?.id || "");
+        if (!uid || uid === me) return false;
+        if (this.session && String(this.session.hostId) === uid) return false;
+        const had = this.viewers.has(uid);
+        this.viewers.add(uid);
+        if (this.session) this.session.viewerIds = [...this.viewers];
+        if (!had && !silent) this.syncWatchers();
+        return !had;
+    }
+
+    removeViewer(userId, silent) {
+        const uid = String(userId || "").trim();
+        if (!uid || !this.viewers.has(uid)) return false;
+        this.viewers.delete(uid);
+        if (this.session) this.session.viewerIds = [...this.viewers];
+        if (!silent) this.syncWatchers();
+        return true;
+    }
+
+    syncWatchers() {
+        if (!this.session) return;
+        this.refreshLocalInvites();
+        if (this.session.role === "host") this.publish(true);
+    }
+
+    refreshLocalInvites() {
+        if (!this.session) return;
+        for (const card of document.querySelectorAll(`.wt-invite[data-wt-sid="${this.session.id}"]`)) {
+            this.refreshInvite(card, { ...this.session, viewerIds: [...this.viewers] });
+        }
+    }
+
+    async collectViewers() {
+        if (this.session?.role !== "host") return;
+        const { channelId, messageId } = this.inviteMessageRef(this.session);
+        if (!channelId || !messageId) return;
+        let changed = false;
+        const rest = this.discordRest();
+        if (rest?.get) {
+            try {
+                const users = await Promise.resolve(rest.get({
+                    url: `/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent("👀")}`,
+                    query: { limit: 100 },
+                }));
+                const list = Array.isArray(users) ? users : (users?.body || users?.users || []);
+                if (Array.isArray(list)) {
+                    for (const user of list) {
+                        if (user && typeof user === "object") this.rememberProfile(user);
+                        if (this.addViewer(user.id || user.userId || user, true)) changed = true;
+                    }
+                }
+            } catch (error) {
+                // keep local set
+            }
+        }
+        try {
+            const msg = BdApi.Webpack?.getStore?.("MessageStore")?.getMessage?.(channelId, messageId);
+            for (const reaction of msg?.reactions || []) {
+                if (!this.isEyesEmoji(reaction)) continue;
+                const users = reaction.users;
+                if (users?.forEach) users.forEach((user) => { if (this.addViewer(user.id || user, true)) changed = true; });
+                for (const id of reaction.userIds || []) {
+                    if (this.addViewer(id, true)) changed = true;
+                }
+            }
+        } catch (error) {
+            // ignore
+        }
+        if (changed) this.syncWatchers();
     }
 
     watchersHtml(session) {
@@ -746,6 +881,7 @@ module.exports = class WatchTogether {
         card.dataset.wtPaused = session.paused ? "1" : "0";
         card.dataset.wtSeq = String(session.seq || 0);
         card.dataset.wtViewers = this.viewerIds(session).join(",");
+        card.dataset.wtPlayer = session.playerUrl || "";
     }
 
     sessionFromCard(card) {
@@ -761,6 +897,7 @@ module.exports = class WatchTogether {
             paused: card.dataset.wtPaused === "1",
             seq: Number(card.dataset.wtSeq || 0),
             viewerIds: (card.dataset.wtViewers || "").split(",").map((id) => id.trim()).filter(Boolean),
+            playerUrl: card.dataset.wtPlayer || "",
         };
     }
 
@@ -1048,20 +1185,89 @@ module.exports = class WatchTogether {
         return pool.slice().sort((a, b) => score(b) - score(a))[0] || null;
     }
 
+    animeHeaders(url) {
+        let origin = "https://old.yummyani.me";
+        try { origin = new URL(url).origin || origin; } catch (error) { /* keep */ }
+        return {
+            Referer: origin + "/",
+            Origin: origin,
+            Accept: "application/json,text/html,*/*",
+            "X-Requested-With": "XMLHttpRequest",
+        };
+    }
+
+    animePageCandidates(url) {
+        const out = [url];
+        try {
+            const parsed = new URL(url);
+            const path = parsed.pathname.replace(/\/+$/, "") + parsed.search;
+            if (/yummyani|yummy-anime/i.test(parsed.hostname)) {
+                out.push(`https://old.yummyani.me${path}`);
+                out.push(`https://yummyani.me${path}`);
+            }
+        } catch (error) {
+            // keep original
+        }
+        return [...new Set(out.filter(Boolean))];
+    }
+
+    animeVideoApiCandidates(pageUrl, pageId) {
+        const urls = [`https://old.yummyani.me/api/anime/${pageId}/videos`];
+        try {
+            const origin = new URL(pageUrl).origin;
+            urls.unshift(`${origin}/api/anime/${pageId}/videos`);
+        } catch (error) {
+            // keep default
+        }
+        return [...new Set(urls)];
+    }
+
+    extractAnimePlayer(html, episode) {
+        const raw = String(html || "");
+        const found = [];
+        const push = (value) => {
+            const iframe = this.normalizeIframe(value);
+            if (iframe && /^https?:\/\//i.test(iframe)) found.push(iframe);
+        };
+        const fromUrl = /(?:https?:)?\/\/(?:[\w.-]+\.)?(?:kodikplayer\.com|kodik\.info|kodik\.cc|aksor\.tv)[^"'\s<>]*/gi;
+        let hit;
+        while ((hit = fromUrl.exec(raw))) push(hit[0]);
+        const fromField = /iframe_url["']?\s*[:=]\s*["']([^"']+)["']/gi;
+        while ((hit = fromField.exec(raw))) push(hit[1]);
+        const unique = [...new Set(found)];
+        if (!unique.length) return null;
+        const want = String(episode || "1");
+        const match = unique.find((item) => item.includes("episode=" + want)) || unique[0];
+        return { iframe: match, player: "Kodik", dubbing: "", number: want };
+    }
+
     async resolveAnimePlayer(info) {
-        const html = await this.getText(info.url);
+        let html = "";
+        let pageUrl = info.url;
+        for (const url of this.animePageCandidates(info.url)) {
+            const text = await this.getText(url, this.animeHeaders(url));
+            if (text && (this.animePageId(text) || /kodik|iframe_url/i.test(text))) {
+                html = text;
+                pageUrl = url;
+                break;
+            }
+            if (text && !html) {
+                html = text;
+                pageUrl = url;
+            }
+        }
         const pageId = this.animePageId(html);
         const episode = this.animeEpisode(info.url, html);
         let videos = [];
         if (pageId) {
-            const data = await this.getJson(this.animeVideosUrl(info.url, pageId));
-            videos = Array.isArray(data?.response) ? data.response : [];
-            if (!videos.length && !/old\.yummyani\.me/i.test(String(info.url || ""))) {
-                const fallback = await this.getJson(`https://old.yummyani.me/api/anime/${pageId}/videos`);
-                videos = Array.isArray(fallback?.response) ? fallback.response : [];
+            for (const apiUrl of this.animeVideoApiCandidates(pageUrl, pageId)) {
+                const data = await this.getJson(apiUrl, this.animeHeaders(pageUrl));
+                videos = Array.isArray(data?.response) ? data.response : [];
+                if (videos.length) break;
             }
         }
-        const picked = this.pickAnimeVideo(videos, episode);
+        let picked = this.pickAnimeVideo(videos, episode);
+        if (!picked?.iframe) picked = this.extractAnimePlayer(html, episode);
         return {
             pageId,
             episode,
@@ -1107,6 +1313,7 @@ module.exports = class WatchTogether {
             title: meta.title || (info.kind === "anime" ? "Аниме" : "YouTube"),
             seq: 0,
             ended: false,
+            playerUrl: "",
         };
         this.invited = false;
         this.queue = [{ info, meta }];
@@ -1149,23 +1356,51 @@ module.exports = class WatchTogether {
     }
 
     isEyesEmoji(event) {
-        const emoji = event?.emoji || event?.reaction?.emoji || {};
-        const name = String(emoji.name || event?.emojiName || event?.emoji_name || "");
-        return name === "👀" || name === "eyes" || name.includes("👀");
+        const emoji = event?.emoji || event?.reaction?.emoji || event || {};
+        const name = String(emoji.name || event?.emojiName || event?.emoji_name || event?.name || "");
+        return name === "👀" || name === "eyes" || name.includes("👀") || name === "%F0%9F%91%80";
+    }
+
+    reactionPayload(event) {
+        const emoji = event?.emoji || event?.reaction?.emoji || event;
+        return {
+            messageId: String(event?.messageId || event?.message_id || event?.message?.id || ""),
+            userId: String(event?.userId || event?.user_id || event?.user?.id || event?.user?.userId || ""),
+            channelId: String(event?.channelId || event?.channel_id || event?.channel?.id || ""),
+            emoji,
+        };
+    }
+
+    isOurInviteMessage(messageId, channelId) {
+        if (!this.session || !messageId) return false;
+        if (this.session.messageId && String(this.session.messageId) === String(messageId)) return true;
+        const ref = this.inviteMessageRef(this.session);
+        if (ref.messageId && String(ref.messageId) === String(messageId)) {
+            if (!this.session.messageId) this.session.messageId = String(messageId);
+            if (channelId && !this.session.channelId) this.session.channelId = String(channelId);
+            return true;
+        }
+        const card = document.querySelector(`.wt-invite[data-wt-sid="${this.session.id}"]`);
+        const scope = card?.closest('[id^="chat-messages-"]');
+        const match = String(scope?.id || "").match(/^chat-messages-(\d+)-(\d+)$/);
+        if (match && match[2] === String(messageId)) {
+            this.session.messageId = match[2];
+            this.session.channelId = this.session.channelId || match[1];
+            return true;
+        }
+        return false;
     }
 
     ingestReaction(event, added) {
-        if (!this.isEyesEmoji(event)) return;
-        const messageId = event?.messageId || event?.message_id || event?.message?.id;
-        if (!this.session || String(messageId) !== String(this.session.messageId)) return;
-        const userId = String(event?.userId || event?.user_id || event?.user?.id || "");
-        const me = String(this.discord().user?.id || "");
-        if (!userId || userId === me) return;
-        const had = this.viewers.has(userId);
-        if (added) this.viewers.add(userId);
-        else this.viewers.delete(userId);
-        if ((added && had) || (!added && !had)) return;
-        if (this.session.role === "host") this.publish(true);
+        if (!this.isEyesEmoji(event) && !this.isEyesEmoji(event?.emoji || event?.reaction)) return;
+        const payload = this.reactionPayload(event);
+        if (Array.isArray(event?.users)) {
+            for (const user of event.users) this.ingestReaction({ ...event, users: null, userId: user?.id || user }, added);
+            return;
+        }
+        if (!this.session || !this.isOurInviteMessage(payload.messageId, payload.channelId)) return;
+        if (added) this.addViewer(payload.userId);
+        else this.removeViewer(payload.userId);
     }
 
     inviteMessageRef(session) {
@@ -1182,17 +1417,74 @@ module.exports = class WatchTogether {
         const session = this.session;
         if (!session || session.role !== "guest") return;
         const { channelId, messageId } = this.inviteMessageRef(session);
+        if (!channelId || !messageId) return;
         const reactions = this.discord().reactions;
-        if (!channelId || !messageId || !reactions) return;
-        const fn = add ? reactions.addReaction : reactions.removeReaction;
-        if (typeof fn !== "function") return;
-        Promise.resolve(fn.call(reactions, channelId, messageId, "👀")).catch(() => {
-            Promise.resolve(fn.call(reactions, channelId, messageId, { name: "👀" })).catch(() => {});
-        });
+        const emoji = { id: null, name: "👀", animated: false };
+        const variants = ["👀", emoji, "%F0%9F%91%80"];
+        if (reactions) {
+            const fn = add ? reactions.addReaction : reactions.removeReaction;
+            if (typeof fn === "function") {
+                Promise.resolve(fn.call(reactions, channelId, messageId, variants[0])).catch(() => {
+                    Promise.resolve(fn.call(reactions, channelId, messageId, variants[1])).catch(() => {});
+                });
+            }
+        }
+        const rest = this.discordRest();
+        const url = `/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent("👀")}/@me`;
+        if (rest) {
+            const req = add ? rest.put : (rest.del || rest.delete);
+            if (typeof req === "function") Promise.resolve(req.call(rest, { url })).catch(() => {});
+        }
     }
 
     signalJoin() {
         this.reactOnInvite(true);
+        this.keepTimers.push(setTimeout(() => this.ensureJoinVisible(), 2200));
+    }
+
+    parseJoinPing(text) {
+        const hit = String(text || "").match(/wtj\|([A-Za-z0-9]+)\|(\d+)(?:\|([^|\s]+))?/);
+        if (!hit) return null;
+        let playerUrl = hit[3] || "";
+        try { playerUrl = playerUrl ? decodeURIComponent(playerUrl) : ""; } catch (error) { /* keep */ }
+        return { id: hit[1], userId: hit[2], playerUrl };
+    }
+
+    async pingJoin() {
+        if (this.session?.role !== "guest") return;
+        const api = this.discord();
+        const { channelId } = this.inviteMessageRef(this.session);
+        const uid = api.user?.id;
+        if (!channelId || !uid || !api.messages?.sendMessage) return;
+        const player = this.session.playerUrl || this.current?.info?.playerUrl || this.playerIframe()?.src || "";
+        const content = `wtj|${this.session.id}|${uid}|${encodeURIComponent(/^https?:/i.test(player) ? player : "")}`;
+        try {
+            const sent = await api.messages.sendMessage(
+                channelId,
+                { content, validNonShortcutEmojis: [], flags: 4 },
+                undefined,
+                {}
+            );
+            const id = sent?.body?.id || sent?.id;
+            if (id && api.messages?.deleteMessage) {
+                setTimeout(() => {
+                    Promise.resolve(api.messages.deleteMessage(channelId, id)).catch(() => {});
+                }, 600);
+            }
+        } catch (error) {
+            // reaction fallback already tried
+        }
+    }
+
+    ensureJoinVisible() {
+        if (this.session?.role !== "guest") return;
+        const me = String(this.discord().user?.id || "");
+        const card = document.querySelector(`.wt-invite[data-wt-sid="${this.session.id}"]`);
+        const scope = card?.closest('[id^="chat-messages-"]') || card?.closest('[class*="messageListItem"]');
+        const parsed = (scope && this.sessionFromNode(scope)) || this.sessionFromCard(card);
+        if (me && parsed?.viewerIds?.map(String).includes(me)) return;
+        this.reactOnInvite(true);
+        this.pingJoin();
     }
 
     signalLeave() {
@@ -1267,6 +1559,23 @@ module.exports = class WatchTogether {
     }
 
     ingestMessage(message) {
+        const ping = this.parseJoinPing(message?.content || "");
+        if (ping && this.session?.role === "host" && ping.id === this.session.id) {
+            this.addViewer(ping.userId);
+            if (ping.playerUrl && (this.session.kind === "ya" || this.current?.info?.kind === "anime") && !this.session.playerUrl) {
+                this.session.playerUrl = ping.playerUrl;
+                if (this.current?.info) this.current.info.playerUrl = ping.playerUrl;
+                this.mountAnimeIframe(ping.playerUrl);
+                this.publish(true);
+            }
+            const api = this.discord();
+            const channelId = message.channel_id || message.channelId || this.session.channelId;
+            const messageId = message.id;
+            if (channelId && messageId && api.messages?.deleteMessage) {
+                Promise.resolve(api.messages.deleteMessage(channelId, messageId)).catch(() => {});
+            }
+            return;
+        }
         const next = this.parseSessionText(message?.content || "");
         if (!next) return;
         if (this.session?.id === next.id && this.session.role === "host" && !this.session.messageId && message?.id) {
@@ -1293,6 +1602,10 @@ module.exports = class WatchTogether {
         this.syncTimer = setInterval(() => {
             if (this.session?.role === "host") {
                 this.kodikPoll();
+                if (Date.now() - (this.lastCollect || 0) > 4000) {
+                    this.lastCollect = Date.now();
+                    this.collectViewers();
+                }
                 this.publish(false);
                 this.checkEnded();
             }
@@ -1358,11 +1671,17 @@ module.exports = class WatchTogether {
         return Promise.resolve(pending).catch(() => {});
     }
 
+    expectedTime(state) {
+        if (!state) return 0;
+        return (Number(state.time) || 0) + (state.paused ? 0 : Math.max(0, (Date.now() - (state.at || Date.now())) / 1000));
+    }
+
     applySession(state) {
         if (this.session?.role !== "guest" || !state) return;
         if (state.seq && this.lastApplySeq >= 0 && state.seq < this.lastApplySeq) return;
         this.lastApplySeq = state.seq || this.lastApplySeq;
-        const expected = state.time + (state.paused ? 0 : Math.max(0, (Date.now() - state.at) / 1000));
+        this.lastYtSync = state;
+        const expected = this.expectedTime(state);
         this.applying = true;
         const video = this.playerVideo();
         if (video && video.readyState >= 1) {
@@ -1374,6 +1693,11 @@ module.exports = class WatchTogether {
             if (!state.paused && !video.paused) this.hideGuestTap();
         } else {
             this.ytListen();
+            if (!this.yt.ready && !this.ytUnlocked) {
+                this.showGuestTap();
+                setTimeout(() => { this.applying = false; }, 250);
+                return;
+            }
             if (!state.paused) {
                 this.ytCommand("playVideo");
                 this.ytCommand("unMute");
@@ -1391,7 +1715,7 @@ module.exports = class WatchTogether {
         if (this.applying || this.session?.role !== "guest") return;
         const state = this.session;
         if (!state || state.paused) return;
-        const expected = state.time + Math.max(0, (Date.now() - state.at) / 1000);
+        const expected = this.expectedTime(state);
         const video = this.playerVideo();
         if (video && video.readyState >= 1) {
             if (video.paused) video.play().catch(() => {});
@@ -1431,14 +1755,56 @@ module.exports = class WatchTogether {
         const state = this.session;
         if (state?.paused && !force) return;
         this.ytListen();
-        this.ytCommand("playVideo");
-        if (!state?.paused) {
-            this.ytCommand("unMute");
-            this.ytCommand("setVolume", [Math.round(this.baseVolume * 100)]);
+        if (this.ytUnlocked || force) {
+            this.ytCommand("playVideo");
+            if (!state?.paused) {
+                this.ytCommand("unMute");
+                this.ytCommand("setVolume", [Math.round(this.baseVolume * 100)]);
+            }
         }
         const video = this.playerVideo();
-        if (video && !state?.paused) video.play().catch(() => {});
-        if (force && state) this.applySession(state);
+        if (video && !state?.paused && (this.ytUnlocked || force)) video.play().catch(() => {});
+        if (force && state && (this.ytUnlocked || this.playerVideo())) this.applySession(state);
+    }
+
+    guestStartPlayback() {
+        this.unlockPlayback();
+        this.ytUnlocked = true;
+        const info = this.current?.info;
+        const state = this.session;
+        const expected = this.expectedTime(state);
+        const kind = info?.kind || (state?.kind === "ya" ? "anime" : "youtube");
+        if (kind === "anime") {
+            this.kodikCommand("play");
+            this.kodikCommand("unmute");
+            this.kodikCommand("volume", { volume: this.baseVolume });
+            if (expected > 0.5) this.kodikCommand("seek", { seconds: expected });
+            const video = this.playerVideo();
+            if (video) video.play().catch(() => {});
+            return true;
+        }
+        const id = info?.id || state?.videoId;
+        if (!id) return false;
+        this.mountIframe(id, { gesture: true, start: expected });
+        this.ytListen();
+        this.ytCommand("playVideo");
+        this.ytCommand("unMute");
+        this.ytCommand("setVolume", [Math.round(this.baseVolume * 100)]);
+        if (expected > 0.5) this.ytCommand("seekTo", [expected, true]);
+        this.upgradeToFilePlayer(id, false).then(() => {
+            const video = this.playerVideo();
+            if (video) {
+                video.muted = false;
+                this.applyVolume(video);
+                if (expected > 0.4) {
+                    try { video.currentTime = expected; } catch (error) { /* ignore */ }
+                }
+                video.play().catch(() => {});
+                if (!video.paused) this.hideGuestTap();
+            }
+            if (state) this.applySession(state);
+        }).catch(() => {});
+        return true;
     }
 
     armGuestKick() {
@@ -1449,16 +1815,12 @@ module.exports = class WatchTogether {
             if (this.closing || this.session?.role !== "guest" || ticks > 16) {
                 clearInterval(this.guestKick);
                 this.guestKick = null;
-                if (this.session?.role === "guest" && !this.session.paused && this.yt.time < 0.2) this.showGuestTap();
+                if (this.session?.role === "guest" && !this.session.paused && !this.ytUnlocked) this.showGuestTap();
                 return;
             }
-            this.kickGuestPlay();
+            if (this.ytUnlocked) this.kickGuestPlay();
         }, 800);
-        this.keepTimers.push(setTimeout(() => {
-            if (this.session?.role === "guest" && !this.session.paused && this.yt.time < 0.2 && !this.playerVideo()) {
-                this.showGuestTap();
-            }
-        }, 1800));
+        this.showGuestTap();
     }
 
     showGuestTap() {
@@ -1497,7 +1859,7 @@ module.exports = class WatchTogether {
             </div>
             <div class="wt-th-stage">
                 <div class="wt-th-poster"></div>
-                ${host ? "" : `<button type="button" class="wt-th-tap" data-wt-act="guestplay" hidden>Нажми, чтобы включить видео</button>`}
+                ${host ? "" : `<button type="button" class="wt-th-tap" data-wt-act="guestplay">Нажми, чтобы начать просмотр</button>`}
             </div>
             ${host ? `
             <div class="wt-th-queue">
@@ -1522,6 +1884,8 @@ module.exports = class WatchTogether {
         this.current = { info, meta };
         this.closing = false;
         this.leavingPip = false;
+        this.ytUnlocked = host;
+        this.lastYtSync = null;
         this.applyWindow(root);
         this.bindWindow(root);
         root.classList.toggle("is-host", host);
@@ -1536,10 +1900,51 @@ module.exports = class WatchTogether {
         if (!host) this.armGuestKick();
     }
 
-    async mountAnime(info, meta) {
+    sameAnimeItem(a, b) {
+        if (!a || !b) return false;
+        if (a.key && b.key && a.key === b.key) return true;
+        const slug = (item) => String(item.url || item.id || "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+        return Boolean(slug(a) && slug(a) === slug(b));
+    }
+
+    applyAnimeResolved(info, resolved) {
+        const next = { ...info, ...resolved };
+        if (resolved.episode && !/[?&]episode=\d+/i.test(String(next.url || ""))) {
+            next.url += (String(next.url || "").includes("?") ? "&" : "?") + "episode=" + resolved.episode;
+            next.key = `ya:${String(next.url).split("?")[0]}:ep${resolved.episode}`;
+        }
+        if (this.current) this.current.info = next;
+        if (this.session) {
+            this.session.playerUrl = resolved.playerUrl || this.session.playerUrl || "";
+            if (this.session.role === "host") {
+                this.session.videoId = this.sessionMedia(next);
+                if (this.invited) this.publish(true);
+            }
+        }
+        return next;
+    }
+
+    showAnimeError(text) {
         const root = this.theaterRoot();
         const old = root?.querySelector(".wt-th-frame, .wt-th-poster");
         if (!old) return;
+        const box = document.createElement("div");
+        box.className = "wt-th-frame wt-th-error";
+        box.innerHTML = `<div>${this.esc(text)}</div><button type="button" data-wt-act="retry-anime">Повторить</button>`;
+        old.replaceWith(box);
+    }
+
+    async mountAnime(info, meta) {
+        const root = this.theaterRoot();
+        const old = root?.querySelector(".wt-th-frame, .wt-th-poster");
+        if (!old) return false;
+        this.pendingAnime = info;
+        const published = info.playerUrl || this.session?.playerUrl || "";
+        if (published && /^https?:\/\//i.test(published)) {
+            this.applyAnimeResolved(info, { playerUrl: published, episode: info.episode || this.animeEpisode(info.url, "") });
+            this.mountAnimeIframe(published);
+            return true;
+        }
         const loading = document.createElement("div");
         loading.className = "wt-th-frame";
         loading.style.display = "grid";
@@ -1548,23 +1953,22 @@ module.exports = class WatchTogether {
         loading.style.background = meta?.poster ? `center/cover url("${meta.poster}")` : "#000";
         loading.textContent = "Загружаю плеер…";
         old.replaceWith(loading);
-        const resolved = await this.resolveAnimePlayer(info);
-        if (this.closing || this.current?.info?.key !== info.key) return;
-        const next = { ...info, ...resolved };
-        if (resolved.episode && !/[?&]episode=\d+/i.test(next.url)) {
-            next.url += (next.url.includes("?") ? "&" : "?") + "episode=" + resolved.episode;
-            next.key = `ya:${next.url.split("?")[0]}:ep${resolved.episode}`;
+        let resolved = { playerUrl: "" };
+        try {
+            resolved = await this.resolveAnimePlayer(info);
+        } catch (error) {
+            resolved = { playerUrl: "" };
         }
-        this.current.info = next;
-        if (this.session && this.session.role === "host") {
-            this.session.videoId = this.sessionMedia(next);
-        }
+        if (this.closing) return false;
+        if (this.current?.info && !this.sameAnimeItem(this.current.info, info)) return false;
         if (resolved.playerUrl) {
+            this.applyAnimeResolved(info, resolved);
             this.mountAnimeIframe(resolved.playerUrl);
-            return;
+            return true;
         }
-        loading.textContent = "Не удалось встроить плеер";
+        this.showAnimeError("Не удалось встроить плеер");
         BdApi.UI.showToast("Плеер аниме не найден", { type: "error" });
+        return false;
     }
 
     mountAnimeIframe(src) {
@@ -1592,7 +1996,30 @@ module.exports = class WatchTogether {
         this.yt = { time: 0, paused: false, ready: false, duration: 0 };
     }
 
-    mountIframe(id) {
+    ytEmbedOrigin() {
+        const origin = String(location.origin || "");
+        if (/^https?:\/\//i.test(origin) && !/^https?:\/\/localhost/i.test(origin) && origin !== "null") return origin;
+        return "https://discord.com";
+    }
+
+    ytEmbedSrc(id, options = {}) {
+        const origin = encodeURIComponent(this.ytEmbedOrigin());
+        const start = Math.max(0, Math.floor(Number(options.start) || 0));
+        const parts = [
+            "autoplay=1",
+            options.muted ? "mute=1" : "",
+            "rel=0",
+            "modestbranding=1",
+            "playsinline=1",
+            "enablejsapi=1",
+            `origin=${origin}`,
+            `widget_referrer=${origin}`,
+            start > 0 ? `start=${start}` : "",
+        ].filter(Boolean);
+        return `https://www.youtube.com/embed/${id}?${parts.join("&")}`;
+    }
+
+    mountIframe(id, options = {}) {
         const root = this.theaterRoot();
         const old = root?.querySelector(".wt-th-frame, .wt-th-poster");
         if (!old) return;
@@ -1604,19 +2031,22 @@ module.exports = class WatchTogether {
         iframe.allowFullscreen = true;
         iframe.referrerPolicy = "strict-origin-when-cross-origin";
         iframe.style.pointerEvents = this.session?.role === "guest" ? "none" : "auto";
-        const origin = encodeURIComponent(location.origin || "https://discord.com");
-        const mute = this.session?.role === "guest" ? "&mute=1" : "";
-        iframe.src = `https://www.youtube.com/embed/${id}?autoplay=1${mute}&rel=0&modestbranding=1&playsinline=1&enablejsapi=1&origin=${origin}`;
+        const guest = this.session?.role === "guest";
+        iframe.src = this.ytEmbedSrc(id, {
+            muted: guest,
+            start: options.start || this.expectedTime(this.session),
+        });
         iframe.addEventListener("load", () => {
             this.ytListen();
             setTimeout(() => this.ytListen(), 400);
             setTimeout(() => {
                 this.ytCommand("setVolume", [Math.round(this.baseVolume * 100)]);
                 this.ytCommand("addEventListener", ["onStateChange"]);
-                if (this.session?.role === "guest") this.kickGuestPlay();
+                if (guest && this.ytUnlocked) this.kickGuestPlay(true);
             }, 500);
         });
         old.replaceWith(iframe);
+        this.yt = { time: Number(options.start) || 0, paused: false, ready: false, duration: this.yt.duration || 0 };
     }
 
     playerIframe() {
@@ -1700,7 +2130,9 @@ module.exports = class WatchTogether {
     ingestYt(event) {
         if (this.ingestKodik(event)) return;
         const iframe = this.playerIframe();
-        if (!iframe || event.source !== iframe.contentWindow) return;
+        const fromYt = /youtube\.com|youtube-nocookie\.com/i.test(String(event.origin || ""));
+        if (!iframe || iframe.dataset.wtKind === "anime") return;
+        if (event.source !== iframe.contentWindow && !fromYt) return;
         let data = event.data;
         if (typeof data === "string") {
             try { data = JSON.parse(data); } catch (error) { return; }
@@ -1709,7 +2141,12 @@ module.exports = class WatchTogether {
         if (data.event === "onReady" || data.event === "initialDelivery") {
             this.yt.ready = true;
             this.ytCommand("setVolume", [Math.round(this.baseVolume * 100)]);
-            if (this.session?.role === "guest") this.kickGuestPlay();
+            if (this.session?.role === "guest" && this.ytUnlocked) {
+                this.ytCommand("unMute");
+                this.ytCommand("playVideo");
+                this.kickGuestPlay(true);
+                this.applySession(this.lastYtSync || this.session);
+            }
         }
         const info = data.info || {};
         if (typeof info.currentTime === "number") this.yt.time = info.currentTime;
@@ -1766,9 +2203,14 @@ module.exports = class WatchTogether {
             if (act === "guestplay") {
                 event.preventDefault();
                 event.stopPropagation();
-                this.unlockPlayback();
-                this.kickGuestPlay(true);
-                this.hideGuestTap();
+                this.guestStartPlayback();
+                return;
+            }
+            if (act === "retry-anime") {
+                event.preventDefault();
+                event.stopPropagation();
+                const info = this.pendingAnime || this.current?.info;
+                if (info?.kind === "anime") this.mountAnime(info, this.current?.meta || {});
                 return;
             }
             if (act === "add") { event.preventDefault(); this.addFromInput(false); return; }
@@ -2454,6 +2896,8 @@ module.exports = class WatchTogether {
         this.closeProxy();
         this.savedMute = null;
         this.yt = { time: 0, paused: true, ready: false, duration: 0 };
+        this.ytUnlocked = false;
+        this.lastYtSync = null;
     }
 
     async addFromInput(playNow) {
@@ -2585,6 +3029,7 @@ module.exports = class WatchTogether {
         if (this.session) {
             this.session.kind = info.kind === "anime" ? "ya" : "yt";
             this.session.videoId = this.sessionMedia(info);
+            this.session.playerUrl = info.playerUrl || "";
             this.session.title = meta.title || (info.kind === "anime" ? "Аниме" : "YouTube");
             this.session.time = 0;
             this.session.paused = false;
@@ -2656,6 +3101,7 @@ module.exports = class WatchTogether {
             this.invited = false;
             this.queue = [];
             this.viewers = new Set();
+            this.viewerMeta = new Map();
             try {
                 await this.stopPlayback();
             } catch (error) {
@@ -2694,16 +3140,16 @@ module.exports = class WatchTogether {
         navigator.clipboard?.writeText(text).catch(() => {});
     }
 
-    async getJson(url) {
-        const raw = await this.getText(url);
+    async getJson(url, extraHeaders = {}) {
+        const raw = await this.getText(url, extraHeaders);
         try { return JSON.parse(raw); } catch (error) { return null; }
     }
 
-    async getText(url) {
-        const fromNode = await this.httpsText(url);
+    async getText(url, extraHeaders = {}) {
+        const fromNode = await this.httpsText(url, "GET", null, extraHeaders);
         if (typeof fromNode === "string") return fromNode;
         if (!BdApi.Net?.fetch) return "";
-        const response = await BdApi.Net.fetch(url, { headers: { Accept: "text/html,application/json" } });
+        const response = await BdApi.Net.fetch(url, { headers: { Accept: "text/html,application/json", ...extraHeaders } });
         return await response.text();
     }
 
