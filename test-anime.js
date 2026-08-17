@@ -119,7 +119,59 @@ test("guest YouTube overlay click starts playback", () => {
     assert.equal(plugin.ytUnlocked, true);
     assert.equal(mounted, "dQw4w9WgXcQ:1");
     assert.ok(commands.includes("playVideo"));
-    assert.ok(commands.includes("unMute"));
+    assert.ok(commands.includes("mute"));
+    assert.ok(commands.indexOf("mute") < commands.indexOf("playVideo"));
+});
+
+test("guest follows host play even if YouTube API is not ready", () => {
+    const commands = [];
+    const prev = {
+        video: plugin.playerVideo,
+        listen: plugin.ytListen,
+        show: plugin.showGuestTap,
+        hide: plugin.hideGuestTap,
+        yt: plugin.ytCommand,
+    };
+    plugin.session = { role: "guest", kind: "yt", videoId: "dQw4w9WgXcQ", paused: true, time: 10, at: Date.now(), seq: 1 };
+    plugin.lastApplySeq = -1;
+    plugin.yt = { time: 10, paused: true, ready: false };
+    plugin.ytUnlocked = false;
+    plugin.applying = false;
+    plugin.playerVideo = () => null;
+    plugin.ytListen = () => {};
+    plugin.showGuestTap = () => {};
+    plugin.hideGuestTap = () => {};
+    plugin.ytCommand = (func) => { commands.push(func); };
+    plugin.applySession({ paused: false, time: 22, at: Date.now(), seq: 4 });
+    plugin.playerVideo = prev.video;
+    plugin.ytListen = prev.listen;
+    plugin.showGuestTap = prev.show;
+    plugin.hideGuestTap = prev.hide;
+    plugin.ytCommand = prev.yt;
+    assert.ok(commands.includes("playVideo"));
+    assert.ok(commands.includes("seekTo"));
+    assert.ok(commands.includes("mute"));
+    assert.ok(commands.indexOf("mute") < commands.indexOf("playVideo"));
+    assert.equal(commands.includes("unMute"), false);
+});
+
+test("join ping does not post youtube urls into chat", () => {
+    assert.equal(source.includes("wtj|${this.session.id}|${uid}|${encodeURIComponent"), false);
+    const prev = {
+        discord: plugin.discord,
+        react: plugin.reactOnInvite,
+        refresh: plugin.refreshLocalInvites,
+    };
+    plugin.session = { role: "guest", id: "abc" };
+    let sent = false;
+    plugin.discord = () => ({ user: { id: "1" }, messages: { sendMessage: async () => { sent = true; } } });
+    plugin.reactOnInvite = () => {};
+    plugin.refreshLocalInvites = () => {};
+    plugin.pingJoin();
+    plugin.discord = prev.discord;
+    plugin.reactOnInvite = prev.react;
+    plugin.refreshLocalInvites = prev.refresh;
+    assert.equal(sent, false);
 });
 
 test("host and guest both mount anime iframe from resolved player URL", async () => {
@@ -168,6 +220,18 @@ test("host and guest both mount anime iframe from resolved player URL", async ()
     global.document = prev.document;
     assert.equal(guestOk, true);
     assert.equal(mounted, playerUrl);
+});
+
+test("guest card shows the current user in observers", () => {
+    const prev = plugin.discord;
+    plugin.viewers = new Set();
+    plugin.viewerMeta = new Map();
+    plugin.session = { id: "abc", role: "guest", hostId: "1", viewerIds: [] };
+    plugin.discord = () => ({ user: { id: "42" } });
+    const html = plugin.watchersHtml({ id: "abc", viewerIds: [] });
+    plugin.discord = prev;
+    assert.ok(html.includes("wt-invite-watcher"));
+    assert.equal(html.includes("Пока никто не присоединился"), false);
 });
 
 test("observers list fills when a guest joins", () => {
