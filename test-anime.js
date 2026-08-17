@@ -62,6 +62,31 @@ test("plugin no longer opens the anime site in a browser", () => {
     assert.equal(source.includes("kodik_player_api"), true);
 });
 
+test("watch button click is not cancelled by pointerdown", () => {
+    assert.equal(source.includes('addEventListener("pointerdown"'), false);
+    let prevented = false;
+    const btn = {
+        getAttribute: (name) => (name === "data-wt-act" ? "watch" : ""),
+        closest: () => ({ dataset: { wtKey: "ya:x:ep1", wtUrl: "https://old.yummyani.me/catalog/item/x" }, querySelectorAll: () => [] }),
+        disabled: false,
+        classList: { contains: () => false },
+        nodeType: 1,
+    };
+    plugin.startSession = () => {
+        throw new Error("should not start on pointerdown");
+    };
+    plugin.handleDocAct({
+        type: "pointerdown",
+        button: 0,
+        target: btn,
+        preventDefault: () => { prevented = true; },
+        stopPropagation() {},
+        stopImmediatePropagation() {},
+        composedPath: () => [btn],
+    });
+    assert.equal(prevented, false);
+});
+
 test("live: resolve Kodik iframe for fire brigade anime", async () => {
     const info = plugin.parseLink("https://old.yummyani.me/catalog/item/plamennaya-brigada-pozharnyh");
     const resolved = await plugin.resolveAnimePlayer(info);

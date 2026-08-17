@@ -2,7 +2,7 @@
  * @name WatchTogether
  * @author DENLOPER
  * @description Карточки YouTube/YummyAnime и общая сессия: приглашение в чат, синхрон паузы и перемотки. Нужен плагин у обоих.
- * @version 1.9.8
+ * @version 1.9.9
  * @source https://github.com/denloper/WatchTogether
  * @updateUrl https://raw.githubusercontent.com/denloper/WatchTogether/main/WatchTogether.plugin.js
  */
@@ -78,7 +78,6 @@ module.exports = class WatchTogether {
         this.onDocAct = (event) => this.handleDocAct(event);
         document.addEventListener("click", this.onDocAct, true);
         document.addEventListener("mousedown", this.onDocAct, true);
-        document.addEventListener("pointerdown", this.onDocAct, true);
         BdApi.UI.showToast("Watch Together готов", { type: "info" });
         this.checkGitHubUpdate(false);
     }
@@ -93,7 +92,6 @@ module.exports = class WatchTogether {
         document.removeEventListener("leavepictureinpicture", this.onLeavePip);
         document.removeEventListener("click", this.onDocAct, true);
         document.removeEventListener("mousedown", this.onDocAct, true);
-        document.removeEventListener("pointerdown", this.onDocAct, true);
         window.removeEventListener("message", this.onYtMessage);
         this.unbindWindow();
         clearInterval(this.orphanTimer);
@@ -141,7 +139,7 @@ module.exports = class WatchTogether {
     pluginMeta() {
         return {
             name: "WatchTogether",
-            version: "1.9.8",
+            version: "1.9.9",
             source: "https://github.com/denloper/WatchTogether",
             updateUrl: "https://raw.githubusercontent.com/denloper/WatchTogether/main/WatchTogether.plugin.js",
         };
@@ -245,6 +243,7 @@ module.exports = class WatchTogether {
     font-family: var(--font-primary, "gg sans", "Segoe UI", sans-serif);
     display: flex; justify-content: center; align-items: center;
     animation: wt-in .28s ease both;
+    position: relative; z-index: 3;
 }
 .wt-art { width: 132px; height: 74px; border-radius: 6px; object-fit: cover; background: #111214; flex: 0 0 132px; }
 .wt-art.poster { width: 74px; height: 104px; flex-basis: 74px; }
@@ -264,6 +263,7 @@ module.exports = class WatchTogether {
     background: linear-gradient(90deg, #1a7f37, #23a55a, #1a7f37);
     background-size: 180% 100%;
     width: 100%;
+    position: relative; z-index: 3; pointer-events: auto;
     animation: wt-shimmer 2.8s linear infinite;
 }
 .wt-btn.join { background: #5865f2; height: 36px; padding: 0 16px; width: 100%; border-radius: 8px; position: relative; z-index: 2; pointer-events: auto; }
@@ -765,6 +765,7 @@ module.exports = class WatchTogether {
     }
 
     handleDocAct(event) {
+        if (event.type === "pointerdown") return;
         if (event.target?.closest?.("#watch-together-theater")) return;
         const path = typeof event.composedPath === "function" ? event.composedPath() : [];
         const fromPath = path.find((node) => {
@@ -776,10 +777,10 @@ module.exports = class WatchTogether {
         if (actNode) {
             event.preventDefault();
             event.stopPropagation();
-            if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
             if (event.type !== "mousedown") return;
             if (event.button != null && event.button !== 0) return;
             if (actNode.disabled || actNode.classList.contains("off")) return;
+            if (!this.beginAct()) return;
             const act = actNode.getAttribute("data-wt-act");
             if (act === "watch") {
                 const card = actNode.closest(".wt-card");
@@ -824,12 +825,19 @@ module.exports = class WatchTogether {
             }
         }
         if (info?.kind !== "anime") return;
-        if (link?.closest?.(".wt-card, .wt-invite")) return;
+        if (link?.closest?.(".wt-card, .wt-invite") || el?.closest?.(".wt-card, .wt-invite")) return;
         event.preventDefault();
         event.stopPropagation();
-        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
         if (event.type !== "mousedown") return;
+        if (!this.beginAct()) return;
         this.startSession(info);
+    }
+
+    beginAct() {
+        const now = Date.now();
+        if (now - (this.lastActAt || 0) < 350) return false;
+        this.lastActAt = now;
+        return true;
     }
 
     mountCard(scope, link, info) {
