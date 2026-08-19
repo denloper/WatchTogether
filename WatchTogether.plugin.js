@@ -2,7 +2,7 @@
  * @name WatchTogether
  * @author DENLOPER
  * @description Карточки YouTube/YummyAnime и общая сессия: приглашение в чат, синхрон паузы и перемотки. Нужен плагин у обоих.
- * @version 1.10.1
+ * @version 1.10.2
  * @source https://github.com/denloper/WatchTogether
  * @updateUrl https://raw.githubusercontent.com/denloper/WatchTogether/main/WatchTogether.plugin.js
  */
@@ -145,7 +145,7 @@ module.exports = class WatchTogether {
     pluginMeta() {
         return {
             name: "WatchTogether",
-            version: "1.10.1",
+            version: "1.10.2",
             source: "https://github.com/denloper/WatchTogether",
             updateUrl: "https://raw.githubusercontent.com/denloper/WatchTogether/main/WatchTogether.plugin.js",
         };
@@ -1921,19 +1921,7 @@ module.exports = class WatchTogether {
         this.ytCommand("playVideo");
         if (expected > 0.5) this.ytCommand("seekTo", [expected, true]);
         this.scheduleUnmute();
-        this.upgradeToFilePlayer(id, false).then(() => {
-            const video = this.playerVideo();
-            if (video) {
-                video.muted = false;
-                this.applyVolume(video);
-                if (expected > 0.4) {
-                    try { video.currentTime = expected; } catch (error) { /* ignore */ }
-                }
-                video.play().catch(() => {});
-                if (!video.paused) this.hideGuestTap();
-            }
-            if (state) this.applySession(state);
-        }).catch(() => {});
+        if (state) this.applySession(state);
         return true;
     }
 
@@ -2023,10 +2011,7 @@ module.exports = class WatchTogether {
         this.syncInviteChrome();
         this.paintQueue();
         if (info.kind === "anime") await this.mountAnime(info, meta);
-        else {
-            this.mountIframe(info.id);
-            if (host) this.upgradeToFilePlayer(info.id, true);
-        }
+        else this.mountIframe(info.id);
         if (!host) this.armGuestKick();
     }
 
@@ -2438,15 +2423,24 @@ module.exports = class WatchTogether {
         root.style.width = `${width}px`;
         const x = Number(this.window.x);
         const y = Number(this.window.y);
-        if (Number.isFinite(x) && Number.isFinite(y)) {
-            const left = Math.max(0, Math.min(window.innerWidth - 80, x));
-            const top = Math.max(0, Math.min(window.innerHeight - 80, y));
-            root.style.left = `${left}px`;
-            root.style.top = `${top}px`;
+        const rail = 88;
+        const onScreen = Number.isFinite(x) && Number.isFinite(y)
+            && x >= rail && y >= 24
+            && x < window.innerWidth - 80 && y < window.innerHeight - 80;
+        if (onScreen) {
+            root.style.left = `${x}px`;
+            root.style.top = `${y}px`;
             root.style.right = "auto";
             root.style.bottom = "auto";
-            this.window.x = left;
-            this.window.y = top;
+            this.window.x = x;
+            this.window.y = y;
+        } else {
+            root.style.left = "auto";
+            root.style.top = "auto";
+            root.style.right = "16px";
+            root.style.bottom = "80px";
+            this.window.x = null;
+            this.window.y = null;
         }
         this.syncPinChrome();
     }
@@ -2494,7 +2488,7 @@ module.exports = class WatchTogether {
         const root = this.theaterRoot();
         if (root && !root.classList.contains("is-pip")) {
             const box = root.getBoundingClientRect();
-            if (box.width > 80 && box.height > 80) {
+            if (box.width > 80 && box.height > 80 && box.left >= 88 && box.top >= 8) {
                 this.window.x = box.left;
                 this.window.y = box.top;
                 this.window.width = box.width;
@@ -2557,39 +2551,6 @@ module.exports = class WatchTogether {
             BdApi.UI.showToast("Pin только для YouTube", { type: "error" });
             return false;
         }
-        try {
-            const video = await this.ensureFilePlayer(id);
-            video.disablePictureInPicture = false;
-            if (video.paused) await video.play();
-            if (document.pictureInPictureElement !== video) {
-                await video.requestPictureInPicture();
-            }
-            this.syncPinChrome();
-            if (this.isPinned()) {
-                this.keepPlaying();
-                return true;
-            }
-        } catch (error) {
-            console.error("[WatchTogether] Pin video", error);
-        }
-        try {
-            const video = this.playerVideo();
-            if (video && video.readyState >= 2) {
-                const sink = this.makeSink();
-                if (this.savedMute === null) this.savedMute = video.muted;
-                video.muted = true;
-                sink.muted = false;
-                sink.disablePictureInPicture = false;
-                if (typeof video.captureStream === "function") sink.srcObject = video.captureStream();
-                else if (typeof video.mozCaptureStream === "function") sink.srcObject = video.mozCaptureStream();
-                if (sink.paused) await sink.play().catch(() => {});
-                if (document.pictureInPictureElement !== sink) await sink.requestPictureInPicture();
-                this.syncPinChrome();
-                if (this.isPinned()) return true;
-            }
-        } catch (error) {
-            console.error("[WatchTogether] Pin sink", error);
-        }
         if (this.enterOsPin(id)) {
             this.syncPinChrome();
             return true;
@@ -2607,7 +2568,7 @@ module.exports = class WatchTogether {
                 width: 480,
                 height: 292,
                 alwaysOnTop: true,
-                frame: true,
+                frame: false,
                 backgroundColor: "#111214",
                 title: "Watch Together",
                 webPreferences: { nodeIntegration: false, contextIsolation: true },
@@ -2615,6 +2576,7 @@ module.exports = class WatchTogether {
             win.setAlwaysOnTop(true, "screen-saver");
             win.setMenuBarVisibility?.(false);
             win.setMenu?.(null);
+            win.setTitle?.("Watch Together");
             win.loadURL(embed);
             win.on("closed", () => {
                 this.pinWin = null;
@@ -3176,7 +3138,6 @@ module.exports = class WatchTogether {
             this.enqueueNextAnime(this.current?.info || info);
         } else {
             this.mountIframe(info.id);
-            if (this.session?.role !== "guest") this.upgradeToFilePlayer(info.id, true);
         }
         this.paintQueue();
         if (asHost && this.invited) this.publish(true);

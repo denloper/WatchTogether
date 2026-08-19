@@ -96,24 +96,30 @@ test("guest YouTube overlay click starts playback", () => {
     const prev = {
         unlock: plugin.unlockPlayback,
         mount: plugin.mountIframe,
-        upgrade: plugin.upgradeToFilePlayer,
+        video: plugin.playerVideo,
         yt: plugin.ytCommand,
         listen: plugin.ytListen,
+        show: plugin.showGuestTap,
+        hide: plugin.hideGuestTap,
         expected: plugin.expectedTime,
     };
     plugin.session = { role: "guest", kind: "yt", videoId: "dQw4w9WgXcQ", paused: false, time: 12, at: Date.now() };
     plugin.current = { info: { kind: "youtube", id: "dQw4w9WgXcQ" } };
     plugin.unlockPlayback = () => {};
     plugin.mountIframe = (id, options) => { mounted = `${id}:${options?.gesture ? 1 : 0}`; };
-    plugin.upgradeToFilePlayer = async () => {};
+    plugin.playerVideo = () => null;
     plugin.ytCommand = (func) => { commands.push(func); };
     plugin.ytListen = () => {};
+    plugin.showGuestTap = () => {};
+    plugin.hideGuestTap = () => {};
     const ok = plugin.guestStartPlayback();
     plugin.unlockPlayback = prev.unlock;
     plugin.mountIframe = prev.mount;
-    plugin.upgradeToFilePlayer = prev.upgrade;
+    plugin.playerVideo = prev.video;
     plugin.ytCommand = prev.yt;
     plugin.ytListen = prev.listen;
+    plugin.showGuestTap = prev.show;
+    plugin.hideGuestTap = prev.hide;
     plugin.expectedTime = prev.expected;
     assert.equal(ok, true);
     assert.equal(plugin.ytUnlocked, true);
@@ -254,6 +260,30 @@ test("observers list fills when a guest joins", () => {
     const ping = plugin.parseJoinPing("wtj|abc|42|https%3A%2F%2Fkodikplayer.com%2Fx");
     assert.equal(ping.userId, "42");
     assert.equal(ping.playerUrl, "https://kodikplayer.com/x");
+});
+
+test("youtube stays on iframe and pin does not use localhost pip", () => {
+    assert.equal(/openTheater[\s\S]{0,2500}upgradeToFilePlayer/.test(source), false);
+    assert.equal(/switchMedia[\s\S]{0,1800}upgradeToFilePlayer/.test(source), false);
+    assert.equal(source.includes("requestPictureInPicture"), false);
+    assert.ok(source.includes("youtube.com/embed/"));
+    assert.ok(source.includes("enterOsPin"));
+});
+
+test("theater does not restore over the server list", () => {
+    const root = { style: {}, querySelector: () => null, classList: { toggle() {} } };
+    const prevLoad = BdApi.Data.load;
+    const prevWindow = global.window;
+    const prevDoc = global.document;
+    global.window = { innerWidth: 1920, innerHeight: 1080 };
+    global.document = { getElementById: () => null };
+    BdApi.Data.load = () => ({ x: 0, y: 0, width: 420 });
+    plugin.applyWindow(root);
+    BdApi.Data.load = prevLoad;
+    global.window = prevWindow;
+    global.document = prevDoc;
+    assert.equal(root.style.right, "16px");
+    assert.equal(root.style.left, "auto");
 });
 
 test("live: resolve Kodik iframe for fire brigade anime", async () => {
